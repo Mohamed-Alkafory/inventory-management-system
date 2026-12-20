@@ -1,0 +1,24 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AllowAccountOwner",
+      "Effect": "Allow",
+      "Principal": { "AWS": "arn:aws:iam::000000000000:root" },
+      "Action": "sns:*",
+      "Resource": "arn:aws:sns:us-east-1:000000000000:inventory-product-image-events"
+    },
+    {
+      "Sid": "AllowS3Publish",
+      "Effect": "Allow",
+      "Principal": { "Service": "s3.amazonaws.com" },
+      "Action": "sns:Publish",
+      "Resource": "arn:aws:sns:us-east-1:000000000000:inventory-product-image-events",
+      "Condition": {
+        "ArnLike": {
+          "aws:SourceArn": "arn:aws:s3:::inventory-product-images"
+        }
+      }
+    }
+  ]
+}

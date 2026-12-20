@@ -1,0 +1,13 @@
+# Floci persistent state is machine-specific; never commit it.
+data/
+
+# Generated lab artifacts (create them locally when following Commands.md).
+image1.png
+image2.png
+reader-download.png
+
+# Local overrides and logs.
+.env
+.env.local
+*.log
+*.tmp
