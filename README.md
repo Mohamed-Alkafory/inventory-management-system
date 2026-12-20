@@ -145,6 +145,80 @@ The PostgreSQL data volume is preserved when using `docker compose down`.
 
 **Warning:** `docker compose down -v` removes the PostgreSQL volume and deletes the persisted database data.
 
+## AWS Cloud Lab (optional S3 integration)
+
+The optional product-image path stores images in S3, sends `ObjectCreated` events through SNS, and fans them out to two SQS queues. It runs locally on Floci; all lab files are in [`cloud-lab/`](cloud-lab/). Local image storage remains the default (`IMAGE_STORAGE=local`), so none of this is required for normal development.
+
+### 1. Run the Inventory application normally
+
+```bash
+cp .env.example .env
+cp backend/.env.example backend/.env
+docker compose up --build -d
+```
+
+The web app is at `http://localhost:8080` and the API at `http://localhost:3010/api/v1`. Stop it with `docker compose down`.
+
+### 2. Start Floci and enable S3
+
+```bash
+cd cloud-lab
+docker compose up -d
+```
+
+Floci listens on `http://localhost:4566`. In `backend/.env` (ignored by Git), set:
+
+```dotenv
+IMAGE_STORAGE=s3
+AWS_REGION=us-east-1
+S3_BUCKET=inventory-product-images
+S3_PUBLIC_BASE_URL=http://localhost:4566
+AWS_ENDPOINT_URL=http://host.docker.internal:4566
+AWS_ACCESS_KEY_ID=<UPLOADER_KEY>
+AWS_SECRET_ACCESS_KEY=<UPLOADER_SECRET>
+```
+
+Then restart only the backend from the repository root:
+
+```bash
+docker compose up -d --no-deps --force-recreate backend
+```
+
+`AWS_ENDPOINT_URL` is the address the backend container uses to reach Floci; `S3_PUBLIC_BASE_URL` is the browser-facing address stored in the database.
+
+### 3. Create local uploader credentials
+
+Run Step 4 of `cloud-lab/Commands.md`. It creates the IAM policies, users, and access keys on Floci. Copy the uploader key and secret into `backend/.env` in place of the placeholders. Never commit real keys. The Floci admin credential `test`/`test` is used only for local setup and bypasses IAM.
+
+### 4. Run the AWS CLI commands
+
+Open PowerShell in `cloud-lab` and create the two local images used by the lab:
+
+```powershell
+[IO.File]::WriteAllBytes("$PWD\image1.png", [Convert]::FromBase64String('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Z9ZsAAAAASUVORK5CYII='))
+[IO.File]::WriteAllBytes("$PWD\image2.png", [Convert]::FromBase64String('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Z9ZsAAAAASUVORK5CYII='))
+```
+
+Then run the steps in `cloud-lab/Commands.md` in order. The file uses relative `file://policies/...` paths, so the working directory must be `cloud-lab`. Replace `<UPLOADER_KEY>`, `<UPLOADER_SECRET>`, `<READER_KEY>`, and `<READER_SECRET>` with the values printed by `create-access-key`.
+
+### 5. Verify the S3 to SNS to SQS flow
+
+After the upload in Step 5, receive from both queues:
+
+```powershell
+aws sqs receive-message --queue-url $URL1
+aws sqs receive-message --queue-url $URL2
+```
+
+Both messages should show `ObjectCreated:Put`, the same bucket and key, and the same SNS `MessageId`. Confirm the object exists with `aws s3 ls s3://inventory-product-images/products/`. To let a browser open stored image URLs in this local lab only, apply `policies/public-read-products-policy.json`:
+
+```powershell
+aws s3api put-public-access-block --bucket inventory-product-images --public-access-block-configuration 'BlockPublicAcls=false,IgnorePublicAcls=false,BlockPublicPolicy=false,RestrictPublicBuckets=false'
+aws s3api put-bucket-policy --bucket inventory-product-images --policy file://policies/public-read-products-policy.json
+```
+
+Keep buckets private outside this local lab.
+
 ## Getting Started
 
 Follow these steps to run the project locally.

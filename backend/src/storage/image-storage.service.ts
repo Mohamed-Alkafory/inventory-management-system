@@ -3,6 +3,7 @@ import {
   Injectable,
   Logger,
   OnModuleInit,
+  Optional,
   PayloadTooLargeException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -10,6 +11,11 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, unlink, writeFile } from 'node:fs/promises';
 import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileTypeFromBuffer } from 'file-type';
+
+import {
+  createProductImageStore,
+  type ProductImageStore,
+} from './s3-image-storage.service.js';
 
 /** 2 MB default, shared by the product image interceptor and the service. */
 export const MAX_IMAGE_SIZE_BYTES = 2 * 1024 * 1024;
@@ -51,22 +57,28 @@ export interface UploadedImageFile {
 }
 
 /**
- * Shared disk storage for uploaded images (product images, avatars, ...).
+ * Shared image storage for uploaded images (product images, avatars, ...).
  *
- * - Files live in `<UPLOADS_DIR>/<folder>/`.
- * - Names are generated UUIDs; client filenames are never used.
+ * - Product images go to S3 when `IMAGE_STORAGE=s3`; otherwise (and always
+ *   for avatars) files live in `<UPLOADS_DIR>/<folder>/`.
+ * - Local files: names are generated UUIDs; client filenames are never used.
  * - The extension comes from the detected magic bytes, not the mimetype or
  *   the client-provided filename.
- * - Only relative `/uploads/...` URLs generated here are owned by the service;
- *   external URLs are never deleted.
+ * - Only local `/uploads/...` URLs and owned S3 `products/` objects generated
+ *   here are deleted; external URLs are never touched.
  */
 @Injectable()
 export class ImageStorageService implements OnModuleInit {
   private readonly logger = new Logger(ImageStorageService.name);
+  private readonly productImages: ProductImageStore | undefined;
   readonly uploadsDir: string;
 
-  constructor(config: ConfigService) {
+  constructor(
+    config: ConfigService,
+    @Optional() productImages?: ProductImageStore,
+  ) {
     this.uploadsDir = resolveUploadsDir(config.get<string>('UPLOADS_DIR'));
+    this.productImages = productImages ?? createProductImageStore(config);
   }
 
   async onModuleInit(): Promise<void> {
@@ -74,9 +86,10 @@ export class ImageStorageService implements OnModuleInit {
   }
 
   /**
-   * Validates and writes one image into `folder`. Returns the relative URL to
-   * persist in the database. The caller owns cleanup if the subsequent DB
-   * write fails.
+   * Validates and writes one image into `folder`. Returns the URL to persist
+   * in the database: an absolute S3 URL for product images when S3 mode is
+   * enabled, a relative `/uploads/...` path otherwise. The caller owns cleanup
+   * if the subsequent DB write fails.
    */
   async save(
     file: UploadedImageFile | undefined,
@@ -104,6 +117,14 @@ export class ImageStorageService implements OnModuleInit {
       );
     }
 
+    if (folder === 'products' && this.productImages?.isEnabled) {
+      return this.productImages.upload({
+        buffer: file.buffer,
+        extension: detected.ext,
+        contentType: detected.mime,
+      });
+    }
+
     const directory = join(this.uploadsDir, folder);
     await mkdir(directory, { recursive: true });
 
@@ -114,11 +135,19 @@ export class ImageStorageService implements OnModuleInit {
   }
 
   /**
-   * Deletes a local image if (and only if) it is a generated
-   * `/uploads/<folder>/<uuid>.<ext>` path. Missing files are ignored, and
-   * external URLs are left untouched.
+   * Deletes an image this service owns:
+   * - an S3 object URL for the configured bucket's `products/` prefix, or
+   * - a generated local `/uploads/<folder>/<uuid>.<ext>` path.
+   *
+   * Missing files are ignored, and external or unrelated URLs are left
+   * untouched.
    */
   async delete(imageUrl: string | null | undefined): Promise<void> {
+    if (imageUrl && this.productImages?.owns(imageUrl)) {
+      await this.productImages.delete(imageUrl);
+      return;
+    }
+
     const absolutePath = this.resolveLocalPath(imageUrl);
     if (!absolutePath) {
       return;

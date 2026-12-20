@@ -1,0 +1,16 @@
+{
+  "TopicConfigurations": [
+    {
+      "Id": "ProductImageCreated",
+      "TopicArn": "arn:aws:sns:us-east-1:000000000000:inventory-product-image-events",
+      "Events": ["s3:ObjectCreated:*"],
+      "Filter": {
+        "Key": {
+          "FilterRules": [
+            { "Name": "prefix", "Value": "products/" }
+          ]
+        }
+      }
+    }
+  ]
+}

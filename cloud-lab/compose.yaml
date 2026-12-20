@@ -1,0 +1,14 @@
+services:
+  floci:
+    image: floci/floci:latest
+    ports:
+      - "4566:4566"
+    environment:
+      FLOCI_SERVICES_IAM_ENFORCEMENT_ENABLED: "true"
+      FLOCI_STORAGE_MODE: persistent
+      FLOCI_STORAGE_PERSISTENT_PATH: /app/data
+    volumes:
+      - ./data:/app/data
+      # Lets Floci launch its optional Web UI sidecar container.
+      # Windows/Docker Desktop requires the leading double slash.
+      - //var/run/docker.sock:/var/run/docker.sock

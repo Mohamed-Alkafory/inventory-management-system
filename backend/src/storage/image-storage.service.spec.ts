@@ -16,6 +16,10 @@ import {
   ImageStorageService,
   type UploadedImageFile,
 } from './image-storage.service.js';
+import { S3ImageStorageService } from './s3-image-storage.service.js';
+import { ConfigService } from '@nestjs/config';
+import { Test } from '@nestjs/testing';
+import { DeleteObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 
 const JPEG = Buffer.concat([
   Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46]),
@@ -177,5 +181,147 @@ describe('ImageStorageService', () => {
     }
 
     await expect(stat(outside)).resolves.toBeDefined();
+  });
+});
+
+describe('ImageStorageService S3 routing', () => {
+  let directory: string;
+
+  const configFor = (
+    values: Record<string, string | undefined>,
+  ): ConfigService =>
+    ({
+      get: (key: string) => values[key],
+      getOrThrow: (key: string) => {
+        const value = values[key];
+        if (value === undefined) {
+          throw new Error(`Missing test config value: ${key}`);
+        }
+        return value;
+      },
+    }) as unknown as ConfigService;
+
+  const s3Values = () => ({
+    IMAGE_STORAGE: 's3',
+    AWS_REGION: 'us-east-1',
+    S3_BUCKET: 'inventory-product-images',
+    S3_PUBLIC_BASE_URL: 'http://localhost:4566',
+    UPLOADS_DIR: directory,
+  });
+
+  const buildService = () => {
+    const send = vi.fn().mockResolvedValue({});
+    const client = { send } as unknown as S3Client;
+    const store = new S3ImageStorageService(configFor(s3Values()), client);
+    const service = new ImageStorageService(configFor(s3Values()), store);
+
+    return { service, send };
+  };
+
+  beforeEach(async () => {
+    directory = await mkdtemp(join(tmpdir(), 'inventory-images-s3-'));
+  });
+
+  afterEach(async () => {
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  it('uploads product images to S3 when enabled', async () => {
+    const { service, send } = buildService();
+    await service.onModuleInit();
+
+    const imageUrl = await service.save(asFile(PNG), 'products');
+
+    expect(imageUrl).toMatch(
+      /^http:\/\/localhost:4566\/inventory-product-images\/products\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.png$/,
+    );
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0][0]).toBeInstanceOf(PutObjectCommand);
+    expect(send.mock.calls[0][0].input.ContentType).toBe('image/png');
+
+    // Nothing was written to the local uploads directory.
+    await expect(stat(join(directory, 'products'))).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+  });
+
+  it('keeps avatars on local disk even when S3 is enabled', async () => {
+    const { service, send } = buildService();
+    await service.onModuleInit();
+
+    const avatarUrl = await service.save(asFile(PNG), 'avatars');
+
+    expect(avatarUrl.startsWith('/uploads/avatars/')).toBe(true);
+    expect(send).not.toHaveBeenCalled();
+
+    const filename = avatarUrl.slice('/uploads/avatars/'.length);
+    const written = await readFile(join(directory, 'avatars', filename));
+    expect(written.equals(PNG)).toBe(true);
+  });
+
+  it('deletes S3 product images through the store', async () => {
+    const { service, send } = buildService();
+    await service.onModuleInit();
+
+    const imageUrl = await service.save(asFile(PNG), 'products');
+    send.mockClear();
+
+    await service.delete(imageUrl);
+
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0][0]).toBeInstanceOf(DeleteObjectCommand);
+    expect(send.mock.calls[0][0].input.Key).toBe(
+      imageUrl.split('/inventory-product-images/')[1],
+    );
+  });
+
+  it('still refuses invalid files in S3 mode', async () => {
+    const { service, send } = buildService();
+    await service.onModuleInit();
+
+    await expect(
+      service.save(asFile(Buffer.from('not an image')), 'products'),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('enforces the 2 MB product limit in S3 mode', async () => {
+    const { service, send } = buildService();
+    await service.onModuleInit();
+
+    await expect(
+      service.save(asFile(Buffer.alloc(MAX_IMAGE_SIZE_BYTES + 1)), 'products'),
+    ).rejects.toBeInstanceOf(PayloadTooLargeException);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('preserves local product storage when S3 mode is disabled', async () => {
+    const service = new ImageStorageService(
+      configFor({ UPLOADS_DIR: directory }),
+    );
+    await service.onModuleInit();
+
+    const imageUrl = await service.save(asFile(PNG), 'products');
+
+    expect(imageUrl.startsWith('/uploads/products/')).toBe(true);
+    const filename = imageUrl.slice('/uploads/products/'.length);
+    const written = await readFile(join(directory, 'products', filename));
+    expect(written.equals(PNG)).toBe(true);
+  });
+
+  it('can be resolved by Nest with only ConfigService provided', async () => {
+    const moduleRef = await Test.createTestingModule({
+      providers: [
+        ImageStorageService,
+        {
+          provide: ConfigService,
+          useValue: configFor({ UPLOADS_DIR: directory }),
+        },
+      ],
+    }).compile();
+
+    expect(moduleRef.get(ImageStorageService)).toBeInstanceOf(
+      ImageStorageService,
+    );
   });
 });
